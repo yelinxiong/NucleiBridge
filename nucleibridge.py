@@ -4,12 +4,6 @@ import pandas as pd
 
 def parameters(cfg):
     value = cfg['nuclear_position_routing']
-    if type(value.get('shift_strict', False)) is not bool:
-        raise ValueError('shift_strict must be boolean')
-    if ('minimum_criteria_passes' in value or value.get('minimum_other_criteria_passes') != 4
-            or type(value['minimum_other_criteria_passes']) is not int
-            or value.get('maximum_shift_um') != 4.0 or value.get('shift_strict') is not False):
-        raise ValueError('Nuclear routing requires displacement <= 4 um and at least 4 of 6 other criteria')
     if not 0 < value['minimum_iou'] <= 1 or not 0 < value['maximum_shift_um'] < np.inf:
         raise ValueError('Invalid nuclear position candidate gates')
     if any(type(value[key]) is not int or value[key] <= 0 for key in ('tile_px', 'halo_px')):
@@ -44,7 +38,7 @@ def foreground_threshold(reader, valid, tissue, occupied, tile, floor):
     return float(max(floor, threshold_otsu(signal.astype(np.float64))))
 
 
-def tile_observations(image, support, contours, origin, threshold, p, gates):
+def tile_observations(image, support, contours, origin, threshold, p, gates, image_shape):
     import cv2
     from skimage.draw import polygon
 
@@ -65,11 +59,16 @@ def tile_observations(image, support, contours, origin, threshold, p, gates):
                          component_iou=np.nan, dapi_x_px=np.nan, dapi_y_px=np.nan,
                          component_area_um2=np.nan, component_touches_window_edge=False,
                          position_reason='no_DAPI_component_overlap')
+        truncated = False
         if len(components) > 1:
             candidate['position_reason'] = 'multiple_DAPI_components_overlap'
         elif len(components) == 1:
             component = int(components[0])
             x, y, w, h, size = stats[component]
+            truncated = bool(
+                (x == 0 and origin[0] > 0) or (y == 0 and origin[1] > 0)
+                or (x+w == width and origin[0]+width < image_shape[1])
+                or (y+h == height and origin[1]+height < image_shape[0]))
             iou = float(pixels[0] / (area+size-pixels[0]))
             cx, cy = centers[component]+origin
             candidate.update(component_he_competitors=int(competitors[component]), component_iou=iou,
@@ -98,6 +97,8 @@ def tile_observations(image, support, contours, origin, threshold, p, gates):
             candidate['criterion_4_area'] = (
                 p['minimum_area_um2'] <= size*p['pixel_size_um']**2 <= p['maximum_area_um2'])
             candidate['criterion_5_iou'] = candidate['component_iou'] >= gates['minimum_iou']
+        candidate['observation_reason'] = candidate['position_reason']
+        candidate['truncated'] = truncated
         yield idx, candidate
 
 
@@ -110,7 +111,7 @@ def positions(reader, valid, tissue, table, vertices, offsets, p, gates, thresho
                               & (np.diff(offsets) >= 3))
     ids = table.he_geometry_id.to_numpy()
     audit = pd.DataFrame(dict(he_geometry_id=ids, mapped_x_px=xy[:, 0], mapped_y_px=xy[:, 1],
-                              position_source='unresolved', position_reason='HE_mapping_not_usable',
+                              observation_reason='not_evaluated', position_source='unresolved', position_reason='HE_mapping_not_usable',
                               output_x_px=np.nan, output_y_px=np.nan, shift_x_px=0.0, shift_y_px=0.0,
                               component_count=0, component_he_competitors=0,
                               component_iou=np.nan, dapi_x_px=np.nan, dapi_y_px=np.nan,
@@ -123,27 +124,45 @@ def positions(reader, valid, tissue, table, vertices, offsets, p, gates, thresho
     bounds = np.full((len(table), 4), np.nan)
     for idx in eligible:
         shape = vertices[offsets[idx]:offsets[idx+1]]
-        bounds[idx] = np.r_[shape.min(axis=0), shape.max(axis=0)]
+        lo, hi = shape.min(axis=0), shape.max(axis=0)
+        if (lo < 0).any() or (hi >= np.asarray(reader.shape[::-1])).any():
+            audit.at[idx, 'position_reason'] = 'mapped_contour_out_of_bounds'
+            continue
+        if (xy[idx] < lo).any() or (xy[idx] > hi).any():
+            audit.at[idx, 'position_reason'] = 'center_outside_contour_bounds'
+            continue
+        bounds[idx] = np.r_[lo, hi]
+    eligible = np.flatnonzero(np.isfinite(bounds[:, 0]))
     grid = np.floor(xy[eligible]/tile).astype(int)
     occupied, inverse = np.unique(grid, axis=0, return_inverse=True)
     if threshold is None:
-        threshold = foreground_threshold(reader, valid, tissue, occupied, tile, p['signal_threshold'])
+        # Keep threshold sampling independent of the processing tile size.
+        sample_grid = np.unique((xy[eligible] // 1024).astype(int), axis=0)
+        threshold = foreground_threshold(reader, valid, tissue, sample_grid, 1024, p['signal_threshold'])
     for group, tile_xy in enumerate(occupied):
         if target_tile is not None and not np.array_equal(tile_xy, target_tile):
             continue
         owners = eligible[inverse == group]
-        origin = np.maximum(tile_xy*tile-halo, 0)
-        end = np.minimum((tile_xy+1)*tile+halo, reader.shape[::-1])
-        if (end <= origin).any():
-            continue
-        overlaps_tile = (bounds[:, :2] < end).all(axis=1) & (bounds[:, 2:] >= origin).all(axis=1)
-        contours = {idx: vertices[offsets[idx]:offsets[idx+1]] for idx in np.flatnonzero(overlaps_tile)}
-        image, support = read_window(reader, valid, tissue, *origin, *end)
-        observations = dict(tile_observations(image, support, contours, origin, threshold, p, gates))
+        # Include full owner contours, then expand only for incomplete components.
+        margin = halo
+        lo = np.minimum(tile_xy*tile, np.floor(bounds[owners, :2].min(axis=0)).astype(int))
+        hi = np.maximum((tile_xy+1)*tile, np.ceil(bounds[owners, 2:].max(axis=0)).astype(int)+1)
+        while True:
+            origin = np.maximum(lo-margin, 0)
+            end = np.minimum(hi+margin, reader.shape[::-1])
+            overlaps_tile = (bounds[:, :2] < end).all(axis=1) & (bounds[:, 2:] >= origin).all(axis=1)
+            contours = {idx: vertices[offsets[idx]:offsets[idx+1]] for idx in np.flatnonzero(overlaps_tile)}
+            image, support = read_window(reader, valid, tissue, *origin, *end)
+            observations = dict(tile_observations(
+                image, support, contours, origin, threshold, p, gates, reader.shape))
+            if not any(observations[i]['truncated'] for i in owners):
+                break
+            margin *= 2
         for idx in owners:
             if idx not in observations:
                 continue
             row = observations[idx]
+            row.pop('truncated')
             candidate_xy = np.array([row['dapi_x_px'], row['dapi_y_px']])
             shift = candidate_xy-xy[idx]
             candidate_available = np.isfinite(candidate_xy).all()
@@ -169,11 +188,15 @@ def positions(reader, valid, tissue, table, vertices, offsets, p, gates, thresho
                 row['position_reason'] = 'no_single_dapi_center_candidate'
             elif not row['criterion_6_shift']:
                 row['position_reason'] = 'DAPI_shift_limit_exceeded'
-            elif other < gates['minimum_other_criteria_passes']:
-                row['position_reason'] = 'fewer_than_4_of_6_other_criteria'
+            elif not row['criterion_7_translated_contour_in_bounds']:
+                row['position_reason'] = 'translated_contour_out_of_bounds'
+            elif not row['criterion_4_area'] or not row['criterion_5_iou']:
+                row['position_reason'] = 'insufficient_component_area_or_overlap'
+            elif not support[tuple((np.rint(candidate_xy).astype(int)-origin)[::-1])]:
+                row['position_reason'] = 'unsupported_DAPI_center'
             else:
                 use_dapi = True
-                row['position_reason'] = 'accepted_shift_and_4_of_6'
+                row['position_reason'] = 'accepted_supported_shift'
             source = 'CODEX_DAPI_center' if use_dapi else 'registered_HE_center'
             if source == 'registered_HE_center':
                 shift = np.zeros(2)
@@ -266,6 +289,8 @@ def translated_vertices(vertices, offsets, audit):
 def route(dapi, table, polygons, *, mpp, min_area, max_area, min_iou,
           valid=None, tissue=None, threshold=None, tile=1024, halo=128):
     """Return audit, translated XY polygons and the applied DAPI threshold."""
+    if any(np.ma.isMaskedArray(a) for a in (dapi, valid, tissue)):
+        raise ValueError("Use explicit boolean support masks")
     dapi = np.asarray(dapi)
     ids = table.he_geometry_id
     if ids.empty or ids.isna().any() or ids.duplicated().any() or set(ids) != set(polygons):
@@ -289,7 +314,7 @@ def route(dapi, table, polygons, *, mpp, min_area, max_area, min_iou,
     offsets = np.cumsum([0]+[len(v) for v in shapes])
     vertices = np.concatenate(shapes)
     p = dict(pixel_size_um=mpp, minimum_area_um2=min_area, maximum_area_um2=max_area, signal_threshold=0)
-    gates = dict(maximum_shift_um=4., shift_strict=False, minimum_other_criteria_passes=4,
+    gates = dict(maximum_shift_um=4.,
                  tile_px=tile, halo_px=halo, minimum_iou=min_iou)
     audit, level = positions(dapi, mask(valid), mask(tissue), table.reset_index(drop=True),
                              vertices, offsets, p, gates, threshold)

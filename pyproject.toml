@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "NucleiBridge"
-version = "0.1.0.dev0"
+version = "0.1.0.dev1"
 requires-python = ">=3.10"
 dependencies = ["numpy>=2,<3", "pandas>=2.2,<3", "opencv-python-headless>=4.10,<6", "scikit-image>=0.24", "shapely>=2,<3"]
 
