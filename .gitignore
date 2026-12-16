@@ -1,0 +1,18 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+.env
+*.tif*
+*.nd2
+*.csv
+*.parquet
+*.npy
+*.npz
+*.pt
+
+# Local review outputs
+/docs/test-results*.txt
+/docs/evidence.svg
+/pytest-results*.xml
